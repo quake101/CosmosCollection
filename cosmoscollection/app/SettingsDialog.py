@@ -1843,7 +1843,6 @@ class SettingsDialog(QDialog):
 
     def _perform_backup(self):
         """Perform a backup of all user data to a JSON file"""
-        import json
         from datetime import datetime
 
         # Get save file path from user
@@ -1858,56 +1857,43 @@ class SettingsDialog(QDialog):
         if not file_path:
             return  # User cancelled
 
-        try:
-            # Collect all user data from database
-            backup_data = {
-                'backup_version': 1,
-                'backup_date': datetime.now().isoformat(),
-                'tables': {}
-            }
+        # Settings are read here, on the UI thread; the tables and the file are
+        # done by BackupWorker (a big session library makes a file of 100 MB+)
+        settings = app_settings()
+        qsettings_data = {}
+        for key in settings.allKeys():
+            value = settings.value(key)
+            # Only include basic JSON-serializable types
+            if isinstance(value, (str, int, float, bool, type(None))):
+                qsettings_data[key] = value
 
-            with self.db_manager.get_connection() as conn:
-                cursor = conn.cursor()
+        self._backup_progress = QProgressDialog("Creating backup...", None, 0, 0, self)
+        self._backup_progress.setWindowTitle("Backup")
+        self._backup_progress.setWindowModality(Qt.WindowModal)
+        self._backup_progress.setMinimumDuration(0)
+        self._backup_progress.setAutoClose(False)
+        self._backup_progress.setAutoReset(False)
 
-                for table in BACKUP_TABLES:
-                    try:
-                        cursor.execute(f"SELECT * FROM {table}")
-                    except sqlite3.OperationalError:
-                        continue  # Table not created yet on this install
-                    backup_data['tables'][table] = {
-                        'columns': [description[0] for description in cursor.description],
-                        'rows': [list(row) for row in cursor.fetchall()]
-                    }
+        self._backup_worker = BackupWorker(file_path, qsettings_data, self)
+        self._backup_worker.done.connect(self._on_backup_done)
+        self._backup_worker.start()
+        self._backup_progress.show()
 
-            # Backup QSettings (only JSON-serializable values)
-            settings = app_settings()
-            qsettings_data = {}
-            for key in settings.allKeys():
-                value = settings.value(key)
-                # Only include basic JSON-serializable types
-                if isinstance(value, (str, int, float, bool, type(None))):
-                    qsettings_data[key] = value
-            backup_data['qsettings'] = qsettings_data
-
-            # Write the JSON file
-            with open(file_path, 'w', encoding='utf-8') as f:
-                json.dump(backup_data, f, indent=2)
-
-            QMessageBox.information(
-                self,
-                "Backup Complete",
-                f"Backup created successfully!\n\nLocation: {file_path}"
-            )
-            logger.info(f"Backup completed successfully to {file_path}")
-
-        except Exception as e:
-            logger.error(f"Error creating backup: {str(e)}", exc_info=True)
-            QMessageBox.critical(self, "Backup Error", f"Failed to create backup: {str(e)}")
+    def _on_backup_done(self, file_path, error):
+        if self._backup_progress is not None:
+            self._backup_progress.close()
+            self._backup_progress = None
+        if error:
+            QMessageBox.critical(self, "Backup Error", f"Failed to create backup: {error}")
+            return
+        QMessageBox.information(
+            self,
+            "Backup Complete",
+            f"Backup created successfully!\n\nLocation: {file_path}"
+        )
 
     def _perform_restore(self):
         """Restore user data from a backup JSON file"""
-        import json
-
         # Confirm with user
         confirm = QMessageBox.warning(
             self,
@@ -1933,29 +1919,195 @@ class SettingsDialog(QDialog):
         if not file_path:
             return  # User cancelled
 
+        # Reading the file and replacing the tables happen in RestoreWorker
+        self._restore_progress = QProgressDialog("Restoring backup...", None, 0, 0, self)
+        self._restore_progress.setWindowTitle("Restore")
+        self._restore_progress.setWindowModality(Qt.WindowModal)
+        self._restore_progress.setMinimumDuration(0)
+        self._restore_progress.setAutoClose(False)
+        self._restore_progress.setAutoReset(False)
+
+        self._restore_worker = RestoreWorker(file_path, self)
+        self._restore_worker.done.connect(self._on_restore_done)
+        self._restore_worker.start()
+        self._restore_progress.show()
+
+    def _on_restore_done(self, file_path, result):
+        if self._restore_progress is not None:
+            self._restore_progress.close()
+            self._restore_progress = None
+
+        if result.get('invalid'):
+            QMessageBox.critical(self, "Invalid Backup", "This file does not appear to be a valid Cosmos Collection backup.")
+            return
+        if result.get('error'):
+            QMessageBox.critical(self, "Restore Error", f"Failed to restore backup: {result['error']}")
+            return
+
         try:
-            # Read the JSON file
-            with open(file_path, 'r', encoding='utf-8') as f:
-                backup_data = json.load(f)
+            # Restore QSettings if present
+            qsettings_data = result.get('qsettings')
+            if isinstance(qsettings_data, dict):
+                settings = app_settings()
+                for key, value in qsettings_data.items():
+                    settings.setValue(key, value)
 
-            # Validate backup file
-            if 'backup_version' not in backup_data or 'tables' not in backup_data:
-                QMessageBox.critical(self, "Invalid Backup", "This file does not appear to be a valid Cosmos Collection backup.")
-                return
+            # Reload the settings dialog with restored data
+            self._load_current_settings()
+        except Exception as e:
+            logger.error(f"Error restoring backup settings: {str(e)}", exc_info=True)
+            QMessageBox.critical(
+                self, "Restore Error",
+                f"Your data was restored, but its settings couldn't be: {str(e)}"
+            )
+            return
 
-            # Verify backup version
-            if backup_data.get('backup_version', 0) > 1:
-                QMessageBox.warning(
-                    self,
-                    "Newer Backup Version",
-                    "This backup was created with a newer version of Cosmos Collection.\n"
-                    "Some data may not be restored correctly."
-                )
+        newer_note = ""
+        if result.get('newer_version'):
+            newer_note = (
+                "This backup was created with a newer version of Cosmos Collection. "
+                "Some data may not have been restored correctly.\n\n"
+            )
+        QMessageBox.information(
+            self,
+            "Restore Complete",
+            f"Backup restored successfully from:\n{file_path}\n\n"
+            f"{newer_note}"
+            "Please restart the application for all changes to take effect."
+        )
+        logger.info(f"Backup restored successfully from {file_path}")
 
-            # Restore database tables
+        # Check that every restored image still points at a real file on disk.
+        # A backup made on another machine (or a moved/renamed image folder) can
+        # leave userimages.image_path pointing nowhere; give the user a chance to
+        # fix that right away instead of discovering broken thumbnails later.
+        invalid_images = self._find_invalid_images()
+        if invalid_images:
+            fixup_dialog = RestoreImageFixupDialog(invalid_images, self.db_manager, self)
+            fixup_dialog.exec()
+
+    def _find_invalid_images(self):
+        """Return restored userimages rows whose image_path no longer exists on disk.
+
+        Each entry is a dict: {'id': userimage id, 'path': last known path, 'name': DSO name}.
+        """
+        invalid = []
+        try:
             with self.db_manager.get_connection() as conn:
                 cursor = conn.cursor()
+                cursor.execute("""
+                    SELECT ui.id, ui.image_path,
+                           COALESCE(GROUP_CONCAT(DISTINCT c.catalogue || ' ' || c.designation), 'Unknown') AS name
+                    FROM userimages ui
+                    LEFT JOIN dsodetail d ON d.id = ui.dsodetailid
+                    LEFT JOIN cataloguenr c ON c.dsodetailid = d.id
+                    WHERE ui.image_path IS NOT NULL AND ui.image_path != ''
+                    GROUP BY ui.id
+                """)
+                rows = cursor.fetchall()
+            for row_id, path, name in rows:
+                if not os.path.exists(path):
+                    invalid.append({'id': row_id, 'path': path, 'name': name})
+        except Exception as e:
+            logger.error(f"Error checking restored image paths: {str(e)}", exc_info=True)
+        return invalid
 
+
+class BackupWorker(QThread):
+    """Writes a backup file: the BACKUP_TABLES rows plus the given settings.
+
+    Runs on its own database connection. The file is built as one string and
+    written in a single call - json.dump's many small writes took ~9 s for a
+    100 MB backup on a network drive - to a temporary file that replaces
+    file_path only once it's complete, so a failed backup never leaves a
+    half-written file or clobbers an older backup of the same name."""
+
+    done = Signal(str, str)  # file_path, error message ('' on success)
+
+    def __init__(self, file_path, qsettings_data, parent=None):
+        super().__init__(parent)
+        self.file_path = file_path
+        self.qsettings_data = qsettings_data
+
+    def run(self):
+        import json
+        from datetime import datetime
+
+        from cosmoscollection.core.DatabaseManager import open_connection
+
+        temp_path = self.file_path + ".partial"
+        try:
+            backup_data = {
+                'backup_version': 1,
+                'backup_date': datetime.now().isoformat(),
+                'tables': {},
+            }
+            conn = open_connection(catalogs=False)
+            try:
+                cursor = conn.cursor()
+                for table in BACKUP_TABLES:
+                    try:
+                        cursor.execute(f"SELECT * FROM {table}")
+                    except sqlite3.OperationalError:
+                        continue  # Table not created yet on this install
+                    backup_data['tables'][table] = {
+                        'columns': [description[0] for description in cursor.description],
+                        'rows': [list(row) for row in cursor.fetchall()]
+                    }
+            finally:
+                conn.close()
+            backup_data['qsettings'] = self.qsettings_data
+
+            text = json.dumps(backup_data, separators=(',', ':'))
+            del backup_data
+            with open(temp_path, 'w', encoding='utf-8') as f:
+                f.write(text)
+            os.replace(temp_path, self.file_path)
+            logger.info(f"Backup completed successfully to {self.file_path}")
+            self.done.emit(self.file_path, '')
+        except Exception as e:
+            logger.error(f"Error creating backup: {str(e)}", exc_info=True)
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+            self.done.emit(self.file_path, str(e))
+
+
+class RestoreWorker(QThread):
+    """Reads a backup file and replaces the BACKUP_TABLES rows with its rows,
+    in one transaction on its own database connection (all or nothing).
+
+    Settings aren't touched here: done hands the file's 'qsettings' back for
+    the UI thread to apply. done's dict has 'invalid' (not a backup file),
+    'error' (message), 'newer_version' and 'qsettings'."""
+
+    done = Signal(str, dict)  # file_path, result
+
+    def __init__(self, file_path, parent=None):
+        super().__init__(parent)
+        self.file_path = file_path
+
+    def run(self):
+        import json
+
+        from cosmoscollection.core.DatabaseManager import open_connection
+
+        result = {}
+        try:
+            with open(self.file_path, 'r', encoding='utf-8') as f:
+                backup_data = json.load(f)
+
+            if (not isinstance(backup_data, dict) or 'backup_version' not in backup_data
+                    or not isinstance(backup_data.get('tables'), dict)):
+                result['invalid'] = True
+                self.done.emit(self.file_path, result)
+                return
+            result['newer_version'] = backup_data.get('backup_version', 0) > 1
+
+            conn = open_connection(catalogs=False)
+            try:
+                cursor = conn.cursor()
                 try:
                     for table in BACKUP_TABLES:
                         if table in backup_data['tables']:
@@ -1965,36 +2117,13 @@ class SettingsDialog(QDialog):
                     # Leave the current data intact rather than half-restored
                     conn.rollback()
                     raise
-
-            # Restore QSettings if present
-            if 'qsettings' in backup_data:
-                settings = app_settings()
-                for key, value in backup_data['qsettings'].items():
-                    settings.setValue(key, value)
-
-            # Reload the settings dialog with restored data
-            self._load_current_settings()
-
-            QMessageBox.information(
-                self,
-                "Restore Complete",
-                f"Backup restored successfully from:\n{file_path}\n\n"
-                "Please restart the application for all changes to take effect."
-            )
-            logger.info(f"Backup restored successfully from {file_path}")
-
-            # Check that every restored image still points at a real file on disk.
-            # A backup made on another machine (or a moved/renamed image folder) can
-            # leave userimages.image_path pointing nowhere; give the user a chance to
-            # fix that right away instead of discovering broken thumbnails later.
-            invalid_images = self._find_invalid_images()
-            if invalid_images:
-                fixup_dialog = RestoreImageFixupDialog(invalid_images, self.db_manager, self)
-                fixup_dialog.exec()
-
+            finally:
+                conn.close()
+            result['qsettings'] = backup_data.get('qsettings')
         except Exception as e:
             logger.error(f"Error restoring backup: {str(e)}", exc_info=True)
-            QMessageBox.critical(self, "Restore Error", f"Failed to restore backup: {str(e)}")
+            result['error'] = str(e)
+        self.done.emit(self.file_path, result)
 
     @staticmethod
     def _restore_table(cursor, table, table_data):
@@ -2024,32 +2153,6 @@ class SettingsDialog(QDialog):
             f"INSERT INTO {table} ({column_list}) VALUES ({placeholders})",
             ([row[i] for i in keep] for row in table_data['rows'])
         )
-
-    def _find_invalid_images(self):
-        """Return restored userimages rows whose image_path no longer exists on disk.
-
-        Each entry is a dict: {'id': userimage id, 'path': last known path, 'name': DSO name}.
-        """
-        invalid = []
-        try:
-            with self.db_manager.get_connection() as conn:
-                cursor = conn.cursor()
-                cursor.execute("""
-                    SELECT ui.id, ui.image_path,
-                           COALESCE(GROUP_CONCAT(DISTINCT c.catalogue || ' ' || c.designation), 'Unknown') AS name
-                    FROM userimages ui
-                    LEFT JOIN dsodetail d ON d.id = ui.dsodetailid
-                    LEFT JOIN cataloguenr c ON c.dsodetailid = d.id
-                    WHERE ui.image_path IS NOT NULL AND ui.image_path != ''
-                    GROUP BY ui.id
-                """)
-                rows = cursor.fetchall()
-            for row_id, path, name in rows:
-                if not os.path.exists(path):
-                    invalid.append({'id': row_id, 'path': path, 'name': name})
-        except Exception as e:
-            logger.error(f"Error checking restored image paths: {str(e)}", exc_info=True)
-        return invalid
 
 
 # --- Folder Scan Worker (for restore image fixup) ---
