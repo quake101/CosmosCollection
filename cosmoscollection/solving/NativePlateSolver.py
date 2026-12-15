@@ -59,9 +59,11 @@ def catalog_stars(catalog, ra, dec, radius, count):
     radius (degrees) of ra, dec, brightest first: an (n, 3) array of ra, dec,
     magnitude. From the sky tiles on disk, fetching what's missing from
     VizieR. Raises SolveFailed if the catalog is needed but can't be reached."""
-    from cosmoscollection.solving.StarTiles import cone_stars, CatalogUnavailable
+    from cosmoscollection.solving.StarTiles import cone_stars, CatalogUnavailable, Cancelled
     try:
         return cone_stars(catalog, ra, dec, radius, count)
+    except Cancelled:
+        raise SolveFailed("Cancelled")
     except CatalogUnavailable as e:
         from cosmoscollection.core.OnlineLimits import OFFLINE_NOTE, is_offline
         if is_offline():
@@ -404,18 +406,28 @@ def solve(path, ra, dec, scale=None, progress=None, cancelled=None, loaded=None)
         if all(abs(math.log(guess / tried)) > math.log(1.2) for tried in fields):
             fields.append(guess)
 
+    from cosmoscollection.solving.StarTiles import watching
+    with watching(progress, cancelled):  # Star catalog downloads say how they're going, and stop
+        return _solve_fields(path, ra, dec, fields, rankings, shape, factor, height, diag_px, say, cancelled,
+                             started)
+
+
+def _solve_fields(path, ra, dec, fields, rankings, shape, factor, height, diag_px, say, cancelled, started):
+    """solve()'s search: each field of view in turn until one matches."""
     catalog_error = None
     for tries, field in enumerate(fields, 1):
         if cancelled and cancelled():
             raise SolveFailed("Cancelled")
-        say(f"Matching stars with the catalog for a {field:.2g}° field...")
+        say(f"Matching stars with the catalog for a {field:.2g}° field (try {tries} of {len(fields)})...")
         attempt = None
         try:
             for stars in rankings:  # The catalog is cached after the first
-                attempt = _try_field(stars, diag_px, field, ra, dec, progress)
+                attempt = _try_field(stars, diag_px, field, ra, dec, say)
                 if attempt is not None:
                     break
         except SolveFailed as e:
+            if str(e) == "Cancelled":
+                raise
             catalog_error = e
             continue
         if attempt is None:

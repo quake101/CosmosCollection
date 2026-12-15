@@ -8,10 +8,13 @@ size touches a manageable number of them. A tile holds every catalog star in
 it brighter than its magnitude limit, so the brightest stars of any cone can
 be put together from the tiles it touches - the answer VizieR would give -
 whichever earlier solves fetched them. Tiles that are missing, or don't reach
-faint enough, are fetched from VizieR in one request per cone (from one of
-its mirrors when CDS doesn't answer).
+faint enough, are fetched from VizieR in one request per cone (Gaia from
+ESA's Gaia archive, or another of VizieR's mirrors, when CDS doesn't answer).
 
     stars = cone_stars("gaia", ra, dec, radius, count)   # (n, 3) ra, dec, mag
+
+    with watching(progress, cancelled):   # Downloads say how they're going, and stop
+        stars = cone_stars(...)
 
 Tiles live in one SQLite file, which every thread shares through one
 connection. It keeps SQLite's default rollback journal: WAL mode with a
@@ -24,6 +27,7 @@ import time
 import logging
 import sqlite3
 import threading
+from contextlib import contextmanager
 
 import numpy as np
 
@@ -39,8 +43,18 @@ VIZIER_MIRRORS = (    # CDS first, then its official mirrors - each serves the s
     "vizier.iucaa.in",          # India
 )
 VIZIER_PATH = "/viz-bin/asu-tsv"
+NO_DATA = {("vizier.cfa.harvard.edu", "gaia")}  # Mirrors whose copy of a catalog is empty - never asked for it
+# ESA's Gaia archive (TAP): Gaia stars straight from the source - asked right
+# after CDS, as the mirrors are slow or don't hold Gaia (CDS's outage page says so)
+GAIA_ARCHIVE = "gea.esac.esa.int"
+GAIA_ARCHIVE_URL = "https://gea.esac.esa.int/tap-server/tap/sync"
+SERVER_NAMES = {"vizier.cds.unistra.fr": "VizieR (Strasbourg)", "vizier.cfa.harvard.edu": "VizieR (Harvard)",
+                "vizier.idia.ac.za": "VizieR (South Africa)", "vizier.nao.ac.jp": "VizieR (Japan)",
+                "vizier.iucaa.in": "VizieR (India)", GAIA_ARCHIVE: "ESA's Gaia archive"}
+CATALOG_NAMES = {"tycho2": "Tycho-2", "gaia": "Gaia"}
 CONNECT_TIMEOUT = 10    # Seconds to wait for a server to answer at all
 READ_TIMEOUT = 120      # Seconds to wait for a big answer
+MAX_WAIT = 60           # Seconds one server gets for its whole answer (a slow mirror can trickle for minutes)
 SKIP_FOR = 120          # Seconds a server that failed is passed over (the next fields and images don't wait on it)
 CATALOGS = {  # VizieR table, then its ra, dec and magnitude columns
     "tycho2": ("I/259/tyc2", ("RAmdeg", "DEmdeg", "VTmag")),
@@ -59,6 +73,37 @@ FILE_NAME = "star_tiles.sqlite"
 class CatalogUnavailable(Exception):
     """VizieR (and its mirrors) couldn't be reached for stars the cache
     doesn't have."""
+
+
+class Cancelled(Exception):
+    """The solve waiting for the stars was stopped (see watching())."""
+
+
+class _TooSlow(Exception):
+    """A server didn't finish its answer within MAX_WAIT seconds."""
+
+
+# ---- Progress and stopping ---------------------------------------------------
+
+_watch = threading.local()
+
+
+@contextmanager
+def watching(progress=None, cancelled=None):
+    """While in this block, this thread's catalog downloads tell progress(message)
+    how they're going, and stop (raising Cancelled) once cancelled() is true."""
+    before = getattr(_watch, "hooks", None)
+    _watch.hooks = (progress, cancelled)
+    try:
+        yield
+    finally:
+        _watch.hooks = before
+
+
+def _hooks():
+    """(progress, cancelled) of this thread's watching(), each callable."""
+    progress, cancelled = getattr(_watch, "hooks", None) or (None, None)
+    return progress or (lambda message: None), cancelled or (lambda: False)
 
 
 # ---- Tiles -------------------------------------------------------------------
@@ -234,13 +279,17 @@ _last_good = {}     # catalog -> the server that last sent a table
 
 
 def _servers(catalog):
-    """The VizieR servers to ask for catalog, in order: the one that last
-    sent its stars, the others, then those that last sent no table - leaving
-    out servers that couldn't be reached in the last SKIP_FOR seconds."""
+    """The servers to ask for catalog, in order: the one that last sent its
+    stars, the others (CDS, ESA's Gaia archive for Gaia, then VizieR's
+    mirrors that hold the catalog), then those that last sent no table -
+    leaving out servers that couldn't be reached in the last SKIP_FOR seconds."""
     now = time.monotonic()
+    servers = [server for server in VIZIER_MIRRORS if (server, catalog) not in NO_DATA]
+    if catalog == "gaia":
+        servers.insert(1, GAIA_ARCHIVE)
     with _servers_lock:
         good = _last_good.get(catalog)
-        order = sorted(VIZIER_MIRRORS, key=lambda server: (server != good, (server, catalog) in _no_table))
+        order = sorted(servers, key=lambda server: (server != good, (server, catalog) in _no_table))
         return [server for server in order if now - _failed_at.get(server, -math.inf) >= SKIP_FOR]
 
 
@@ -274,15 +323,99 @@ def _table_lines(text):
     return None
 
 
+def _archive_lines(text):
+    """The data lines of an answer from ESA's Gaia archive (CSV) - None if it
+    isn't one (an error page). Its columns are those of VizieR's answers."""
+    lines = text.splitlines()
+    if not lines or lines[0].strip().lower() != "ra,dec,phot_g_mean_mag":
+        return None
+    return [line.replace(",", "\t") for line in lines[1:]]
+
+
+def _query(server, catalog, ra, dec, radius, count, brighter_than):
+    """(url, GET params, POST form) asking server for the `count` brightest
+    stars of catalog within radius of ra, dec."""
+    if server == GAIA_ARCHIVE:
+        brighter = f" AND phot_g_mean_mag < {brighter_than:.3f}" if brighter_than is not None else ""
+        adql = (f"SELECT TOP {int(count)} ra, dec, phot_g_mean_mag FROM gaiadr3.gaia_source "
+                f"WHERE 1 = CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra:.5f}, {dec:+.5f}, {radius:.4f})) "
+                f"AND phot_g_mean_mag IS NOT NULL{brighter} ORDER BY phot_g_mean_mag")
+        return GAIA_ARCHIVE_URL, None, {"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "csv", "QUERY": adql}
+    source, columns = CATALOGS[catalog]
+    params = {"-source": source, "-c": f"{ra:.5f} {dec:+.5f}", "-c.rd": f"{radius:.4f}",
+              "-out": ",".join(columns), "-sort": columns[2], "-out.max": str(count)}
+    if brighter_than is not None:
+        params[columns[2]] = f"<{brighter_than:.3f}"
+    return f"https://{server}{VIZIER_PATH}", params, None
+
+
+def _download(server, catalog, url, params, form):
+    """The text of server's answer, waited for at most MAX_WAIT seconds in
+    all (_TooSlow after that) - telling this thread's watching() how long
+    it's taking, and stopping (Cancelled) when it's cancelled.
+
+    The request runs in a thread of its own, so a server that sends its
+    answer a trickle at a time, or none at all, holds up nothing: it's left
+    to finish or time out on its own."""
+    import requests
+    progress, cancelled = _hooks()
+    stop = threading.Event()
+    answer = {}
+
+    def run():
+        try:
+            if form is None:
+                response = requests.get(url, params=params, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT), stream=True)
+            else:
+                response = requests.post(url, data=form, timeout=(CONNECT_TIMEOUT, READ_TIMEOUT), stream=True)
+            with response:
+                response.raise_for_status()
+                chunks = []
+                for chunk in response.iter_content(65536):
+                    if stop.is_set():
+                        return
+                    chunks.append(chunk)
+                answer["text"] = b"".join(chunks).decode(response.encoding or "utf-8", errors="replace")
+        except Exception as e:  # requests' errors, given to the waiting thread
+            answer["error"] = e
+
+    what = f"Downloading {CATALOG_NAMES.get(catalog, catalog)} stars from {SERVER_NAMES.get(server, server)}"
+    progress(f"{what}...")
+    thread = threading.Thread(target=run, name=f"Star catalog from {server}", daemon=True)
+    started = time.monotonic()
+    thread.start()
+    shown = 0
+    while True:
+        thread.join(0.25)
+        if not thread.is_alive():
+            break
+        if cancelled():
+            stop.set()
+            raise Cancelled()
+        waited = time.monotonic() - started
+        if waited > MAX_WAIT:
+            stop.set()
+            raise _TooSlow(f"no answer within {MAX_WAIT} seconds")
+        if int(waited) > shown:
+            shown = int(waited)
+            progress(f"{what}... {shown} s")
+    if "error" in answer:
+        raise answer["error"]
+    if "text" not in answer:
+        raise requests.RequestException("The answer stopped short")
+    return answer["text"]
+
+
 def _vizier(catalog, ra, dec, radius, count, brighter_than=None):
     """The `count` brightest stars of catalog within radius of ra, dec (only
     those brighter than brighter_than, if given), from VizieR: ((n, 3) array
     of ra, dec, magnitude, brightest first; whether VizieR stopped at count).
 
-    Asks CDS, then its mirrors, until one sends a table; none from every
-    server that answers means there are no stars there. A server that
-    can't be reached is passed over for a couple of minutes, so a solve
-    that tries several fields (or images) doesn't wait on it each time.
+    Asks CDS, then (Gaia) ESA's Gaia archive, then VizieR's mirrors, until
+    one sends a table; none from every server that answers means there are
+    no stars there. A server that can't be reached, or takes longer than
+    MAX_WAIT, is passed over for a couple of minutes, so a solve that tries
+    several fields (or images) doesn't wait on it each time.
 
     When VizieR stops at count it can leave out a few stars brighter than the
     last it sends, even bright ones - stars brighter than a magnitude are all
@@ -291,28 +424,22 @@ def _vizier(catalog, ra, dec, radius, count, brighter_than=None):
     from cosmoscollection.core.OnlineLimits import OFFLINE_NOTE, is_offline, online_request
     if is_offline():
         raise CatalogUnavailable(OFFLINE_NOTE)
-    source, columns = CATALOGS[catalog]
-    params = {"-source": source, "-c": f"{ra:.5f} {dec:+.5f}", "-c.rd": f"{radius:.4f}",
-              "-out": ",".join(columns), "-sort": columns[2], "-out.max": str(count)}
-    if brighter_than is not None:
-        params[columns[2]] = f"<{brighter_than:.3f}"
     servers = _servers(catalog)
     if not servers:
         raise CatalogUnavailable("VizieR and its mirrors didn't answer in the last few minutes")
     lines, answered, problems = None, False, []
     for server in servers:
+        url, params, form = _query(server, catalog, ra, dec, radius, count, brighter_than)
         try:
             with online_request("vizier"):
-                response = requests.get(f"https://{server}{VIZIER_PATH}", params=params,
-                                        timeout=(CONNECT_TIMEOUT, READ_TIMEOUT))
-            response.raise_for_status()
-        except requests.RequestException as e:
+                text = _download(server, catalog, url, params, form)
+        except (requests.RequestException, _TooSlow) as e:
             _server_answered(server, catalog, "failed")
-            problems.append(f"{server}: {type(e).__name__}")
+            problems.append(f"{server}: {type(e).__name__.lstrip('_')}")
             logger.info(f"Star catalog query to {server} failed: {e}")
             continue
         answered = True
-        lines = _table_lines(response.text)
+        lines = _archive_lines(text) if server == GAIA_ARCHIVE else _table_lines(text)
         _server_answered(server, catalog, "no table" if lines is None else "table")
         if lines is not None:
             break
@@ -402,9 +529,12 @@ def cone_stars(catalog, ra, dec, radius, count):
     # others wait, then use it.
     wider = _tiles_for(level, ra, dec, radius + FETCH_PAD * _height(level))
     keys = {(catalog, level) + tile for tile in wider}
+    _progress, cancelled = _hooks()
     with _claims:
         while keys & _claimed:
-            _claims.wait()
+            if cancelled():
+                raise Cancelled()
+            _claims.wait(0.25)
         _claimed.update(keys)
     try:
         found = _load(catalog, level, tiles)

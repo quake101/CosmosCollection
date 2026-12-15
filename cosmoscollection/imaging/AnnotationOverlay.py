@@ -683,6 +683,10 @@ class PlateSolveQueue(QObject):
         """Why the image's last plate solve failed, or None."""
         return self._failures.get(path)
 
+    def ahead(self, path):
+        """How many images are solved before path, while it waits (0 otherwise)."""
+        return next((i for i, entry in enumerate(self._queue) if entry[0] == path), 0)
+
     def waiting(self, paths=None):
         """How many of paths (None: any) are being or waiting to be solved."""
         wanted = None if paths is None else set(paths)
@@ -705,7 +709,8 @@ class PlateSolveQueue(QObject):
 
     def stop(self, paths=None):
         """Drop the waiting images among paths (None: all); the one being
-        solved finishes its current solver, then stops."""
+        solved stops (failing with "Cancelled") - within a second in the
+        built-in solver and ASTAP, once astrometry.net is done with it there."""
         wanted = None if paths is None else set(paths)
         running = self._queue[0] if self._worker is not None and self._queue else None
         dropped = [entry[0] for entry in self._queue

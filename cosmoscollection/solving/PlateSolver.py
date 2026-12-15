@@ -168,6 +168,33 @@ def _save_solution(image_path, result, fresh):
         logger.warning(f"Could not save the plate solve for {image_path}: {e}")
 
 
+def _run_stoppable(cmd, timeout, say, cancelled):
+    """Run a solver program - a CompletedProcess (text output), or None if it
+    was stopped because cancelled() came true. say(message) every second or
+    so with how long it has been running; subprocess.TimeoutExpired after
+    timeout seconds (the program is stopped)."""
+    cancelled = cancelled or (lambda: False)
+    started = time.monotonic()
+    process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    shown = 0
+    while True:
+        try:
+            stdout, stderr = process.communicate(timeout=0.25)
+            return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+        except subprocess.TimeoutExpired:
+            pass
+        waited = time.monotonic() - started
+        if cancelled() or waited > timeout:
+            process.kill()
+            process.communicate()
+            if waited > timeout:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            return None
+        if int(waited) > shown:
+            shown = int(waited)
+            say(f"Solving with ASTAP... {shown} s")
+
+
 def _solve_builtin(image_path, hints, say, cancelled):
     """The built-in solver's result - None if it can't be used (no position hint)."""
     if hints.get('ra') is None or hints.get('dec') is None:
@@ -229,7 +256,8 @@ def solve_image(image_path: str, hints: Dict[str, Any] = None, fresh: bool = Fal
                     errors.append("ASTAP: not installed or not found")
                     continue
                 say("Solving with ASTAP...")
-                result = solver.solve_with_astap(image_path, hints, use_saved=not fresh)
+                result = solver.solve_with_astap(image_path, hints, use_saved=not fresh, progress=say,
+                                                 cancelled=cancelled)
             else:
                 # Online - only with a usable API key
                 key_problem = solver.astrometry_key_problem()
@@ -404,7 +432,7 @@ class PlateSolver:
         return self.astap_path is not None
 
     def solve_with_astap(self, image_path: str, hints: Dict[str, Any] = None,
-                         use_saved: bool = True) -> PlateSolveResult:
+                         use_saved: bool = True, progress=None, cancelled=None) -> PlateSolveResult:
         """
         Solve image using ASTAP
 
@@ -412,6 +440,8 @@ class PlateSolver:
             image_path: Path to image file
             hints: Optional dict with 'ra', 'dec', 'radius' (search radius in degrees)
             use_saved: return the image's saved .wcs solution, if it has one, without solving
+            progress: progress(message) as it goes (how long ASTAP has been at it)
+            cancelled: cancelled() - ASTAP is stopped once it's true
 
         Returns:
             PlateSolveResult
@@ -443,10 +473,12 @@ class PlateSolver:
             # ASTAP can't read XISF - solve a temporary FITS copy instead. ASTAP
             # writes its .wcs/.ini next to the file it solves, so those land in
             # the temp dir and the .wcs gets copied next to the original.
+            say = progress or (lambda message: None)
             solve_path = image_path
             if Path(image_path).suffix.lower() in _CONVERT_TO_FITS_EXTENSIONS:
                 temp_dir = tempfile.mkdtemp(prefix="cosmos_solve_")
                 logger.info(f"Converting {image_path} to FITS for ASTAP")
+                say("Converting the image for ASTAP...")
                 solve_path = _write_solver_fits(image_path, temp_dir)
 
             # Build command
@@ -464,14 +496,12 @@ class PlateSolver:
                 # found anything (seconds to a minute or so with the whole sky)
                 cmd.extend(["-r", "180"])
 
-            # Run ASTAP
+            # Run ASTAP - stopped when cancelled, or after 5 minutes
             logger.info(f"Running ASTAP: {' '.join(cmd)}")
-            process = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=300  # 5 minute timeout
-            )
+            process = _run_stoppable(cmd, 300, say, cancelled)
+            if process is None:
+                result.error_message = "Cancelled"
+                return result
 
             # Log ASTAP output for debugging
             logger.info(f"ASTAP return code: {process.returncode}")

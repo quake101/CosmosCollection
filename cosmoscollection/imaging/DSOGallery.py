@@ -7,6 +7,7 @@ Displays all DSO objects with images in a responsive grid gallery format
 import sys
 import os
 import re
+import time
 import logging
 import threading
 from datetime import datetime
@@ -28,7 +29,7 @@ from cosmoscollection.catalog.DSONames import type_name
 from cosmoscollection.core.Settings import app_settings
 from cosmoscollection.core.Paths import path_key
 from cosmoscollection.core.DatabaseManager import DatabaseManager
-from cosmoscollection.core.Formatting import format_duration
+from cosmoscollection.core.Formatting import count_text, format_duration
 from cosmoscollection.ui.WindowPositionManager import WindowPositionMixin
 from cosmoscollection.ui.WindowLifetime import refresh_open, release_on_close
 from cosmoscollection.equipment.EquipmentPicker import equipment_filter_combo, fill_equipment_filter
@@ -668,9 +669,15 @@ class AddImageDialog(WindowPositionMixin, QDialog):
         self._solves_queued = set()  # Paths this dialog queued - stopped if it's cancelled
         self._can_solve_blind = None  # ASTAP is available (no position needed)
         self._session_id = None       # The Session Manager session it came from, once one is chosen
+        self._solve_started = None    # time.monotonic() the selected file's solve started, while it runs
+        self._solve_message = ""      # What the solver last said it's doing
+        self._solve_stopped = False   # The user stopped the selected file's solve
         self._objects_timer = QTimer(self)
         self._objects_timer.setSingleShot(True)
         self._objects_timer.timeout.connect(self._update_objects)
+        self._elapsed_timer = QTimer(self)  # Ticks the solve's time while it runs
+        self._elapsed_timer.setInterval(1000)
+        self._elapsed_timer.timeout.connect(self._show_solving)
 
         self.setAcceptDrops(True)
         self._init_ui()
@@ -763,18 +770,44 @@ class AddImageDialog(WindowPositionMixin, QDialog):
         self.detected_label.hide()
         right_col.addWidget(self.detected_label)
 
-        # Offers to import telescope/camera/date/integration time from an
-        # existing Session Manager session for the same DSO, when the file's
-        # own metadata didn't supply them (e.g. a PixelMath-composited XISF
-        # result, which carries no acquisition metadata at all). Never
-        # auto-applied - always an explicit click, matching this app's
-        # existing "always confirm, never silently auto-attach" convention
-        # for cross-feature data reuse (see SessionManager.DropMatchDialog).
-        self.session_import_btn = QPushButton("Import from Session...")
-        self.session_import_btn.setMaximumWidth(260)
+        # The Session Manager session the image likely came from - for its DSO
+        # or another object in it, or pointed where it is - offering its
+        # telescope/camera/date/integration time in one click: a processed
+        # image (e.g. a PixelMath-composited XISF) often carries none of its
+        # own. Never auto-applied, per the app's "always confirm, never
+        # silently auto-attach" convention (see SessionManager.DropMatchDialog).
+        # Shown beside the details it fills in (added with them, below)
+        self.session_box = QFrame()
+        self.session_box.setObjectName("sessionBox")
+        self.session_box.setMaximumWidth(340)
+        themed_style(self.session_box, lambda: f"""
+            QFrame#sessionBox {{
+                background-color: {COLORS['background_light']};
+                border: 1px solid {COLORS['border_light']};
+                border-radius: 4px;
+            }}
+        """)
+        session_layout = QVBoxLayout(self.session_box)
+        session_layout.setContentsMargins(8, 6, 8, 6)
+        session_layout.setSpacing(4)
+        self.session_label = QLabel("")
+        self.session_label.setWordWrap(True)
+        self.session_label.setTextFormat(Qt.RichText)
+        themed_style(self.session_label, lambda: f"font-size: {font_size(9)};")
+        session_layout.addWidget(self.session_label)
+        session_buttons = QHBoxLayout()
+        session_buttons.setSpacing(6)
+        self.session_use_btn = QPushButton("Use Its Details")
+        self.session_use_btn.setToolTip("Fill in the telescope, camera, integration time and date from this session")
+        self.session_use_btn.clicked.connect(self._use_suggested_session)
+        session_buttons.addWidget(self.session_use_btn)
+        self.session_import_btn = QPushButton("Other Sessions...")
+        self.session_import_btn.setToolTip("Choose another matching session to fill in the details from")
         self.session_import_btn.clicked.connect(self._show_session_import_menu)
-        self.session_import_btn.hide()
-        right_col.addWidget(self.session_import_btn)
+        session_buttons.addWidget(self.session_import_btn)
+        session_buttons.addStretch()
+        session_layout.addLayout(session_buttons)
+        self.session_box.hide()
 
         # The other catalog objects in the image, found by plate solving it
         # in the background - the image can be added to them too
@@ -784,6 +817,29 @@ class AddImageDialog(WindowPositionMixin, QDialog):
         self.objects_status.setMaximumWidth(260)
         self.objects_status.hide()
         right_col.addWidget(self.objects_status)
+        # How the plate solve is going: busy bar, Stop / Try Again, and what
+        # the solver is doing just now
+        self.solve_row = QWidget()
+        self.solve_row.setMaximumWidth(260)
+        solve_layout = QHBoxLayout(self.solve_row)
+        solve_layout.setContentsMargins(0, 0, 0, 0)
+        solve_layout.setSpacing(6)
+        self.solve_busy = QProgressBar()
+        self.solve_busy.setRange(0, 0)  # Busy - a solve's length can't be known ahead
+        self.solve_busy.setTextVisible(False)
+        self.solve_busy.setFixedHeight(8)
+        solve_layout.addWidget(self.solve_busy, 1)
+        self.solve_button = QPushButton("Stop")
+        self.solve_button.clicked.connect(self._on_solve_button)
+        solve_layout.addWidget(self.solve_button)
+        self.solve_row.hide()
+        right_col.addWidget(self.solve_row)
+        self.solve_detail = QLabel("")
+        themed_style(self.solve_detail, lambda: f"color: {COLORS['text_secondary']}; font-size: {font_size(8)};")
+        self.solve_detail.setWordWrap(True)
+        self.solve_detail.setMaximumWidth(260)
+        self.solve_detail.hide()
+        right_col.addWidget(self.solve_detail)
         self.objects_list = QListWidget()
         self.objects_list.setMaximumWidth(260)
         self.objects_list.setMaximumHeight(130)
@@ -847,7 +903,13 @@ class AddImageDialog(WindowPositionMixin, QDialog):
         self.notes_edit.setMaximumWidth(FIELD_MAX_WIDTH)
         form_layout.addRow("Notes:", self.notes_edit)
 
-        layout.addLayout(form_layout)
+        # The matching session beside the details it can fill in
+        details_row = QHBoxLayout()
+        details_row.setSpacing(24)
+        details_row.addLayout(form_layout)
+        details_row.addWidget(self.session_box, 0, Qt.AlignTop)
+        details_row.addStretch()
+        layout.addLayout(details_row)
 
         # Inline validation feedback (shown instead of popping a dialog
         # for every missing field)
@@ -983,6 +1045,9 @@ class AddImageDialog(WindowPositionMixin, QDialog):
             self._stop_solves(keep=path)
             self._solved_data = None
             self._object_checks = {}
+            self._solve_started = None
+            self._solve_message = ""
+            self._solve_stopped = False
         self.selected_file = path
         self.file_path_edit.setText(path)
         self._clear_error(self.file_path_edit)
@@ -1130,22 +1195,57 @@ class AddImageDialog(WindowPositionMixin, QDialog):
             return None
         return str(date_obs).strip()[:10] or None
 
-    def _find_matching_sessions(self, dso_index):
-        """Find Session Manager sessions for the DSO at dso_data[dso_index],
-        matching by normalized designation (the same normalization
-        _match_dso_index uses) since a session's dso_name is free text a user
-        typed when logging it, not a catalog ID. Only returns sessions that
-        have at least one importable field (telescope/camera/integration
-        time) - a bare 'Planned' session with nothing filled in yet isn't
-        worth suggesting."""
-        if dso_index is None or dso_index < 0 or dso_index >= len(self.dso_data):
+    def _image_names(self):
+        """{normalized name: weight} of the objects the image shows: the chosen
+        DSO's designations (2), then the other catalog objects its plate solve
+        found in it (1)."""
+        from cosmoscollection.sessions.SessionFileScanner import normalize_object_name
+        names = {}
+        others = [obj.dsodetailid for obj in self._solved_data.dsos] if self._solved_data is not None else []
+        for weight, dsodetailids in ((2, [self.dso_combo.currentData()]), (1, others)):
+            for dsodetailid in dsodetailids:
+                index = self._dso_indexes.get(dsodetailid)
+                if index is None:
+                    continue
+                for designation in self.dso_data[index][1].split(','):
+                    designation = designation.strip()
+                    if designation.startswith("NAME "):  # 'NAME Tadpole Nebula': a common name
+                        designation = designation[5:]
+                    key = normalize_object_name(designation)
+                    if len(key) >= 2:
+                        names.setdefault(key, weight)
+        return names
+
+    def _points_here(self, ra, dec):
+        """Whether a session pointed at ra, dec (degrees) took this image:
+        inside it, once it's plate solved - else near where its header says
+        it points, or its chosen DSO."""
+        from cosmoscollection.sessions.SessionManager import DROP_MATCH_MAX_SEPARATION_DEG
+        from cosmoscollection.sessions.SessionFileScanner import angular_separation_deg
+        if ra is None or dec is None:
+            return False
+        data = self._solved_data
+        if data is not None:
+            x, y = data.wcs.sky_to_pixel(ra, dec)
+            return x is not None and 0 <= x < data.width and 0 <= y < data.height
+        hints = self.solve_hints()
+        return hints is not None and \
+            angular_separation_deg(hints["ra"], hints["dec"], ra, dec) <= DROP_MATCH_MAX_SEPARATION_DEG
+
+    def _find_matching_sessions(self):
+        """Session Manager sessions the image likely came from, likeliest
+        first: for its DSO or another object in it (by name - a session's
+        dso_name is free text, 'IC 410 (Tadpoles)', not a catalog ID), or
+        pointed at it. Sessions in progress come first, then planned ones,
+        then the stronger match and the newest. Only sessions with something
+        to fill in (telescope, camera or integration time) - a bare planned
+        session isn't worth suggesting. The session whose details are filled
+        in stays first."""
+        from cosmoscollection.sessions.SessionFileScanner import normalize_object_name
+        from cosmoscollection.sessions.SessionManager import OPEN_STATUSES
+        names = self._image_names()
+        if not names and self.solve_hints() is None:
             return []
-
-        _, designations_str = self.dso_data[dso_index]
-        designations_norm = {
-            re.sub(r'[^A-Z0-9-]', '', d.upper()) for d in designations_str.split(',')
-        }
-
         matches = []
         try:
             db_manager = DatabaseManager()
@@ -1154,41 +1254,70 @@ class AddImageDialog(WindowPositionMixin, QDialog):
                 # camera: its Equipment's name, else the name it was given
                 cursor.execute(f"""
                     SELECT s.id, s.dso_name, s.session_date, tel.name as telescope_name,
-                           s.camera_id, {EquipmentMapper.session_camera_sql('s')}, s.integration_seconds, s.status
+                           s.camera_id, {EquipmentMapper.session_camera_sql('s')}, s.integration_seconds, s.status,
+                           s.ra_deg, s.dec_deg, s.earliest_sub_date, s.latest_sub_date
                     FROM usersessions s
                     LEFT JOIN usertelescopes tel ON s.telescope_id = tel.id
                     ORDER BY s.session_date DESC, s.id DESC
                 """)
                 for (session_id, dso_name, session_date, telescope_name, camera_id, camera, integration_seconds,
-                     status) in cursor.fetchall():
-                    if not dso_name:
-                        continue
-                    name_norm = re.sub(r'[^A-Z0-9-]', '', dso_name.upper())
-                    if name_norm not in designations_norm:
-                        continue
+                     status, ra, dec, earliest, latest) in cursor.fetchall():
                     if not (telescope_name or camera or integration_seconds):
+                        continue
+                    score = names.get(normalize_object_name(dso_name), 0) + int(self._points_here(ra, dec))
+                    if not score:
                         continue
                     matches.append({
                         "id": session_id, "dso_name": dso_name, "session_date": session_date,
                         "telescope_name": telescope_name, "camera_id": camera_id, "camera": camera,
                         "integration_seconds": integration_seconds, "status": status,
+                        "earliest_sub_date": earliest, "latest_sub_date": latest, "score": score,
                     })
         except Exception as e:
             logger.debug(f"Error finding matching sessions: {e}")
+        # The one whose details are filled in first; newest first already, which
+        # sorted() keeps within each rank
+        return sorted(matches, key=lambda s: (s["id"] != self._session_id, s["status"] != "In Progress",
+                                              s["status"] not in OPEN_STATUSES, -s["score"]))
 
-        return matches
+    @staticmethod
+    def _session_summary(session):
+        """'RedCat 51 · ASI2600MM Pro · 14h 20m · 2026-11-20 to 2026-12-10'"""
+        parts = [session[key] for key in ("telescope_name", "camera") if session.get(key)]
+        if session.get("integration_seconds"):
+            parts.append(format_duration(session["integration_seconds"]))
+        first = str(session.get("earliest_sub_date") or session.get("session_date") or "")[:10]
+        last = str(session.get("latest_sub_date") or "")[:10]
+        if first:
+            parts.append(f"{first} to {last}" if last and last != first else first)
+        return " · ".join(parts)
 
     def _check_for_matching_sessions(self):
-        """Show/hide the 'Import from Session...' button depending on whether
-        the currently-selected DSO has any matching sessions with data to offer."""
-        self._matching_sessions = self._find_matching_sessions(self.dso_combo.currentIndex())
-        if self._matching_sessions:
-            count = len(self._matching_sessions)
-            self.session_import_btn.setText(
-                "Import from Session..." if count == 1 else f"Import from Session... ({count} found)")
-            self.session_import_btn.show()
+        """Suggest the likeliest matching session, with the others a click away."""
+        import html
+        self._matching_sessions = self._find_matching_sessions()
+        if not self._matching_sessions:
+            self.session_box.hide()
+            return
+        best = self._matching_sessions[0]
+        status = f" ({html.escape(best['status'] or '')})"
+        if best["id"] == self._session_id:
+            heading = "Details from session"
+        elif best["status"] == "In Progress":
+            heading, status = "Session in progress found", ""
         else:
-            self.session_import_btn.hide()
+            heading = "Matching session found"
+        self.session_label.setText(f"<b>{heading}:</b> {html.escape(best['dso_name'] or '')}{status}<br>"
+                                   f"{html.escape(self._session_summary(best))}")
+        self.session_use_btn.setText("Fill In Again" if best["id"] == self._session_id else "Use Its Details")
+        others = len(self._matching_sessions) - 1
+        self.session_import_btn.setText(f"{others} More..." if others else "")
+        self.session_import_btn.setVisible(others > 0)
+        self.session_box.show()
+
+    def _use_suggested_session(self):
+        if self._matching_sessions:
+            self._import_session_data(self._matching_sessions[0])
 
     def _show_session_import_menu(self):
         """Let the user pick which matching session to import equipment/date/
@@ -1198,16 +1327,8 @@ class AddImageDialog(WindowPositionMixin, QDialog):
 
         menu = QMenu(self)
         for session in self._matching_sessions:
-            hours = (session["integration_seconds"] or 0) / 3600.0
-            parts = [session["session_date"] or "Unknown date"]
-            if session["telescope_name"]:
-                parts.append(session["telescope_name"])
-            if session["camera"]:
-                parts.append(session["camera"])
-            if hours > 0:
-                parts.append(f"{hours:.1f}h")
-            parts.append(f"({session['status']})")
-            action = menu.addAction(" — ".join(parts))
+            label = f"{session['dso_name']} ({session['status']}) — {self._session_summary(session)}"
+            action = menu.addAction(label)
             action.triggered.connect(lambda checked=False, s=session: self._import_session_data(s))
 
         menu.exec(self.session_import_btn.mapToGlobal(
@@ -1243,7 +1364,7 @@ class AddImageDialog(WindowPositionMixin, QDialog):
         metadata auto-fill this always overwrites the fields - the user just
         told us which session's data they want. The image is linked to it."""
         self._session_id = session.get("id")
-        if session["telescope_name"]:
+        if session.get("telescope_name"):
             self.telescope_combo.setCurrentText(session["telescope_name"])
             self._telescope_auto_filled = True
         if session.get("camera"):
@@ -1252,15 +1373,19 @@ class AddImageDialog(WindowPositionMixin, QDialog):
             item = info.cameras.get(session.get("camera_id")) if info is not None else None
             self.camera_combo.setCurrentText(item["name"] if item else self._equipment_name("camera", session["camera"]))
             self._camera_auto_filled = True
-        if session["session_date"]:
-            self.date_edit.setText(str(session["session_date"])[:10])
+        # Its last night's subs, as a stacked file's own DATE-OBS would say -
+        # else the date it's filed under
+        date_taken = session.get("latest_sub_date") or session.get("session_date")
+        if date_taken:
+            self.date_edit.setText(str(date_taken)[:10])
             self._date_auto_filled = True
-        if session["integration_seconds"]:
+        if session.get("integration_seconds"):
             self.integration_edit.setText(format_duration(session["integration_seconds"]))
             self._integration_auto_filled = True
 
         self._clear_error(self.telescope_combo)
         self._clear_error(self.camera_combo)
+        self._check_for_matching_sessions()
 
     def _on_dso_manually_changed(self, index):
         """User picked a DSO themselves; stop treating the selection as a guess"""
@@ -1307,18 +1432,70 @@ class AddImageDialog(WindowPositionMixin, QDialog):
             self._can_solve_blind = "astap" in solver_order() and PlateSolver().is_astap_available()
         return self._can_solve_blind
 
-    def _show_objects_status(self, text, tooltip=""):
+    def _show_objects_status(self, text, tooltip="", detail="", button=None):
+        """The plate solve's status line; detail: a smaller line under it (what
+        the solver is doing, or why it failed); button: "Stop" or "Try Again"
+        beside the busy bar (shown with "Stop"), or None for neither."""
         self.objects_status.setText(text)
         self.objects_status.setToolTip(tooltip)
         self.objects_status.setVisible(bool(text))
+        self.solve_detail.setText(detail)
+        self.solve_detail.setVisible(bool(detail))
+        self.solve_busy.setVisible(button == "Stop")
+        self.solve_button.setText(button or "")
+        self.solve_row.setVisible(button is not None)
+        if button != "Stop":
+            self._elapsed_timer.stop()
 
     def _on_solve_changed(self, path):
         if path == self.selected_file and self._objects_timer is not None:
             self._objects_timer.start(0)
 
     def _on_solve_progress(self, path, _name, message):
-        if path == self.selected_file and plate_solve_queue().state(path) == "solving":
-            self._show_objects_status("Finding the objects in this image (plate solving)…", message)
+        if path == self.selected_file:
+            self._solve_message = message
+            if plate_solve_queue().state(path) == "solving":
+                self._show_solving()
+
+    def _show_solving(self):
+        """The selected file's solve under way: how long it has taken, and what
+        the solver is doing - or what it's waiting for."""
+        queue = plate_solve_queue()
+        state = queue.state(self.selected_file) if self.selected_file else None
+        if self._solve_stopped and state == "solving":
+            self._show_objects_status("Stopping…")  # Until the solver gets to a stopping point
+            return
+        if state == "queued":
+            ahead = queue.ahead(self.selected_file)
+            self._show_objects_status("Finding the objects in this image (plate solving)…",
+                                      detail=f"Waiting for {count_text(ahead, 'other image')} to be plate solved "
+                                             f"first…" if ahead else "Starting…", button="Stop")
+        elif state == "solving":
+            if self._solve_started is None:
+                self._solve_started = time.monotonic()
+            minutes, seconds = divmod(int(time.monotonic() - self._solve_started), 60)
+            self._show_objects_status(f"Finding the objects in this image (plate solving)… {minutes}:{seconds:02d}",
+                                      detail=self._solve_message or "Starting…", button="Stop")
+        else:
+            return
+        if not self._elapsed_timer.isActive():
+            self._elapsed_timer.start()
+
+    def _on_solve_button(self):
+        """Stop: stop the selected file's plate solve. Try Again: solve it again."""
+        path = self.selected_file
+        if not path:
+            return
+        if self.solve_button.text() == "Stop":
+            self._solve_stopped = True
+            plate_solve_queue().stop([path])
+            self._show_objects_status("Stopping…")
+        else:
+            self._solve_stopped = False
+            self._solve_started = None
+            self._solve_message = ""
+            self._solves_tried = {attempt for attempt in self._solves_tried if attempt[0] != path}
+        self._objects_timer.start(0)
 
     def _update_objects(self):
         """Show the other objects in the selected file once it's plate solved,
@@ -1336,13 +1513,20 @@ class AddImageDialog(WindowPositionMixin, QDialog):
                 self._show_objects(data)
                 return
             state = "checking"  # Being read - ready() comes back here
-        self._solved_data = None
+        if self._solved_data is not None:
+            self._solved_data = None
+            self._check_for_matching_sessions()
         self.objects_list.hide()
         if state == "checking":
             self._show_objects_status("Checking for a plate solve…")
             return
         if state in ("queued", "solving"):
-            self._show_objects_status("Finding the objects in this image (plate solving)…")
+            self._show_solving()
+            return
+        self._solve_started = None
+        if self._solve_stopped:
+            self._show_objects_status("Plate solving stopped, so the other objects in this image aren't known.",
+                                      button="Try Again")
             return
         hints = self.solve_hints()
         attempt = self._solve_attempt(hints)
@@ -1350,11 +1534,14 @@ class AddImageDialog(WindowPositionMixin, QDialog):
             self._solves_tried.add(attempt)
             if queue.add(path, hints, self._main_dso_name() or os.path.basename(path), first=True):
                 self._solves_queued.add(path)
-                self._show_objects_status("Finding the objects in this image (plate solving)…")
+                self._solve_message = ""
+                self._show_solving()
                 return
         if state == "failed":
+            reasons = (queue.failure(path) or "").strip()
             self._show_objects_status("Couldn't plate solve this image to find the other objects in it.",
-                                      queue.failure(path) or "")
+                                      tooltip=reasons, detail=reasons.splitlines()[0] if reasons else "",
+                                      button="Try Again")
         elif hints is None:
             self._show_objects_status("Choose the DSO to also find the other objects in this image.")
         else:
@@ -1363,7 +1550,9 @@ class AddImageDialog(WindowPositionMixin, QDialog):
     def _show_objects(self, data):
         """List the solved image's other objects (choosing its DSO from them,
         if none is chosen yet)."""
+        found = data is not self._solved_data
         self._solved_data = data
+        self._solve_started = None
         if self.dso_combo.currentIndex() < 0:
             best = next((obj for obj in data.dsos if obj.dsodetailid in self._dso_indexes), None)
             if best is not None:
@@ -1372,7 +1561,10 @@ class AddImageDialog(WindowPositionMixin, QDialog):
                 self.detected_label.setText("Found by plate solving the image — please verify this is correct.")
                 self.detected_label.show()
                 self._clear_error(self.dso_combo)
-                self._check_for_matching_sessions()
+                found = True
+        if found:
+            # Sessions for the other objects in it, or pointed inside it
+            self._check_for_matching_sessions()
         self.objects_list.blockSignals(True)
         count = _fill_objects_list(self.objects_list, data, {self.dso_combo.currentData()}, self._object_checks)
         self.objects_list.blockSignals(False)
@@ -1396,6 +1588,7 @@ class AddImageDialog(WindowPositionMixin, QDialog):
         if self._objects_timer is not None:
             self._objects_timer.stop()
             self._objects_timer = None
+            self._elapsed_timer.stop()
             if result != QDialog.Accepted:
                 self._stop_solves()
             plate_solve_queue().changed.disconnect(self._on_solve_changed)
